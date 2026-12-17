@@ -1,0 +1,212 @@
+diff --git a/client/src/App.jsx b/client/src/App.jsx
+index d06a8be..83e4f9c 100644
+--- a/client/src/App.jsx
++++ b/client/src/App.jsx
+@@ -63,8 +63,13 @@ export default function App() {
+         <section className="messages">
+           {messages.length === 0 && (
+             <div className="empty">
+-              <h2>Upload a document to get started</h2>
+-              <p>Supports PDF, TXT and Markdown files.</p>
++              <h2>Ask about the sample handbook</h2>
++              <p>Three company documents are already indexed. Try one of these, or upload your own.</p>
++              <div className="demo-examples">
++                {["How many paid leaves do I get, and can I carry them forward?", "What is the hotel limit in metro cities?", "Can I work from another country?", "How do I claim travel expenses?"].map((q) => (
++                  <button key={q} type="button" onClick={() => handleSend(q)}>{q}</button>
++                ))}
++              </div>
+             </div>
+           )}
+           {messages.map((m, i) => (
+diff --git a/client/src/demo/docs.js b/client/src/demo/docs.js
+new file mode 100644
+index 0000000..6b1616f
+--- /dev/null
++++ b/client/src/demo/docs.js
+@@ -0,0 +1,57 @@
++// Sample documents for the demo (a fictional company handbook)
++export const SAMPLE_DOCS = [
++{ name: "Employee-Handbook-2026.md", text: `# Northwind Studio Employee Handbook 2026
++
++## Working hours
++Our core hours are 11:00 to 16:00 IST, Monday to Friday. Outside core hours you can plan your day the way that suits you, as long as you work about 40 hours a week. Please keep your calendar up to date so teammates know when you are available.
++
++## Remote work
++Northwind is remote-first. You can work from home or from any of our partner co-working spaces in Bengaluru, Pune and Delhi NCR. The company pays up to ₹6,000 per month for a co-working membership. Working from another country for more than 30 days needs approval from HR, because of tax and compliance rules.
++
++## Equipment
++Every employee receives a laptop on joining: a MacBook Pro for engineering and design roles, and a MacBook Air for other roles. You also get a one-time home office allowance of ₹25,000 for a chair, desk, monitor or headphones. Laptops are refreshed every 3 years. Lost or damaged equipment must be reported to it-help@northwind.dev within 24 hours.
++
++## Learning budget
++Each employee has a learning budget of ₹40,000 per year. It can be used for courses, books, certifications and conference tickets. Unused budget does not carry forward. Submit receipts in the HR portal under Learning to get reimbursed within 15 days.
++
++## Performance reviews
++Reviews happen twice a year, in April and October. You write a self review, your manager writes a review, and two peers of your choice give feedback. Salary revisions are made once a year after the April cycle.
++
++## Code of conduct
++Treat colleagues, clients and partners with respect. Harassment or discrimination of any kind is not tolerated. Concerns can be raised with your manager, with HR, or anonymously through the ethics form on the intranet.` },
++{ name: "Leave-Policy.md", text: `# Leave Policy
++
++## Paid leave
++Employees receive 24 days of paid leave per calendar year, credited at 2 days per month. Paid leave can be used for holidays, personal work or rest.
++
++## Carry forward and encashment
++Up to 10 unused days of paid leave can be carried forward to the next year. Any balance above 10 days lapses on 31 March. Unused leave cannot be encashed, except at the time of exit, when the remaining balance is paid out with the final settlement.
++
++## Applying for leave
++Leave of more than 3 consecutive working days must be requested in the HR portal at least 2 weeks in advance and approved by your reporting manager. Shorter leave can be requested with 2 days of notice. In an emergency, inform your manager on the same day and apply in the portal later.
++
++## Sick leave
++Sick leave is separate from paid leave: 10 days per year. A doctor's note is needed for sick leave of more than 2 consecutive days. Sick leave does not carry forward.
++
++## Public holidays
++The company observes 10 public holidays a year. The list is published in December for the coming year. You may swap up to 2 holidays for festivals that matter to you.
++
++## Parental leave
++Birthing parents get 26 weeks of paid parental leave. Other parents get 6 weeks of paid leave, which can be taken any time within the first year.` },
++{ name: "Travel-and-Expenses.md", text: `# Travel and Expense Policy
++
++## Booking travel
++All work travel is booked through the travel desk at travel@northwind.dev at least 7 days before the trip. Economy class is used for flights under 6 hours. For longer flights, premium economy is allowed.
++
++## Hotels
++Hotel stays are covered up to ₹6,500 per night in metro cities and ₹4,500 per night in other cities. Please choose hotels close to the client office or venue.
++
++## Daily allowance
++On work trips you receive a daily allowance of ₹1,500 for meals and local transport. You do not need to submit receipts for the daily allowance.
++
++## Claiming expenses
++Other expenses, such as client dinners or taxis to the airport, are claimed in the HR portal under Expenses within 30 days of the trip. Attach a receipt for every item above ₹500. Approved claims are paid with the next salary.
++
++## Client entertainment
++Client meals are covered up to ₹2,500 per person. Alcohol is not reimbursed.` },
++];
+diff --git a/client/src/demo/mockApi.js b/client/src/demo/mockApi.js
+new file mode 100644
+index 0000000..7fad1ca
+--- /dev/null
++++ b/client/src/demo/mockApi.js
+@@ -0,0 +1,104 @@
++// Demo mode: an in-browser stand-in for the RAG backend.
++// The real app embeds chunks into ChromaDB and has Claude write the answer;
++// here retrieval is keyword based (BM25) and the answer is put together from
++// the most relevant sentences, with the same [n] citations and streaming.
++import { SAMPLE_DOCS } from "./docs.js";
++
++const KEY = "kb_demo_docs_v1", CHUNK = 1000, OVERLAP = 200, TOP_K = 4;
++let docs;
++try { docs = JSON.parse(localStorage.getItem(KEY)); } catch {}
++if (!docs) docs = SAMPLE_DOCS;
++const persist = () => { try { localStorage.setItem(KEY, JSON.stringify(docs)); } catch {} };
++
++// split like LangChain's RecursiveCharacterTextSplitter: paragraphs, then sentences
++function chunk(text) {
++  const parts = text.split(/\n\s*\n/).flatMap((p) => (p.length > CHUNK ? p.match(/[^.!?]+[.!?]+\s*/g) || [p] : [p]));
++  const out = []; let cur = "";
++  for (const p of parts) {
++    if ((cur + "\n\n" + p).length > CHUNK && cur) { out.push(cur.trim()); cur = cur.slice(-OVERLAP).replace(/^\S*\s/, "") + "\n\n" + p; }
++    else cur = cur ? cur + "\n\n" + p : p;
++  }
++  if (cur.trim()) out.push(cur.trim());
++  return out;
++}
++const STOP = new Set("a an the and or of to in on for is are was be can i my me do does how what when where which who you your it this that with as at by from much many get have has any".split(" "));
++const stem = (w) => (w.length < 4 ? w : w.replace(/ies$|ied$/, "y").replace(/(ing|ed)$/, "").replace(/([^s])s$/, "$1").replace(/e$/, ""));
++const tokens = (s) => (s.toLowerCase().normalize("NFKD").match(/[a-z0-9₹]+/g) || []).filter((w) => w.length > 1 && !STOP.has(w)).map(stem);
++let index = [];
++function rebuild() {
++  index = docs.flatMap((d) => chunk(d.text).map((text) => ({ source: d.name, text, toks: tokens(text) })));
++}
++rebuild();
++function search(q) {
++  const qt = [...new Set(tokens(q))], N = index.length, avg = index.reduce((a, c) => a + c.toks.length, 0) / (N || 1);
++  const df = Object.fromEntries(qt.map((t) => [t, index.filter((c) => c.toks.includes(t)).length]));
++  return index.map((c) => {
++    let s = 0;
++    for (const t of qt) {
++      const f = c.toks.filter((x) => x === t).length; if (!f) continue;
++      const idf = Math.log(1 + (N - df[t] + 0.5) / (df[t] + 0.5));
++      s += idf * (f * 2.2) / (f + 1.2 * (0.25 + 0.75 * c.toks.length / avg));
++    }
++    return { ...c, score: s };
++  }).filter((c) => c.score > 0).sort((a, b) => b.score - a.score).slice(0, TOP_K);
++}
++const idf = (t) => Math.log(1 + index.length / (1 + index.filter((c) => c.toks.includes(t)).length));
++function answer(q, hits) {
++  if (!hits.length || hits[0].score < 1) return "I couldn't find anything about that in the uploaded documents. Try rephrasing the question, or upload a document that covers it.";
++  const qt = new Set(tokens(q)), top = hits[0].score;
++  const sentences = hits.filter((h) => h.score >= top * 0.35).flatMap((h, i) => h.text.replace(/^#+.*$/gm, "").split(/(?<=[.!?])\s+|\n+/).map((x) => x.trim()).filter((x) => x.length > 12)
++    .map((s) => { const m = new Set(tokens(s).filter((t) => qt.has(t))); const w = [...m].reduce((a, t) => a + idf(t), 0); return { s: s.trim(), n: hits.indexOf(h) + 1, m: m.size, w, sc: w + h.score / 5 }; }))
++    .filter((x) => x.m > 0);
++  const best = Math.max(0, ...sentences.map((x) => x.w));
++  const seen = new Set(), picked = [];
++  for (const x of sentences.filter((x) => x.w >= best * 0.5).sort((a, b) => b.sc - a.sc)) { if (seen.has(x.s)) continue; seen.add(x.s); picked.push(x); if (picked.length === 3) break; }
++  if (!picked.length) return "The documents mention this, but I couldn't find a clear answer. Have a look at the sources below.";
++  const lines = picked.map((x) => `- ${x.s} [${x.n}]`);
++  return `Here's what your documents say:\n\n${lines.join("\n")}`;
++}
++
++const json = (status, body) => new Response(JSON.stringify(body), { status, headers: { "Content-Type": "application/json" } });
++const realFetch = window.fetch.bind(window);
++window.fetch = async (input, init = {}) => {
++  const url = new URL(typeof input === "string" ? input : input.url, location.href);
++  const i = url.pathname.indexOf("/api/");
++  if (url.origin !== location.origin || i < 0) return realFetch(input, init);
++  const path = url.pathname.slice(i + 4), method = (init.method || "GET").toUpperCase();
++
++  if (path === "/documents" && method === "GET")
++    return json(200, { documents: docs.map((d) => ({ name: d.name, chunks: chunk(d.text).length })) });
++  if (path.startsWith("/documents/") && method === "DELETE") {
++    const name = decodeURIComponent(path.slice(11)); docs = docs.filter((d) => d.name !== name); persist(); rebuild();
++    return json(200, { deleted: name });
++  }
++  if (path === "/documents" && method === "POST") {
++    const indexed = [];
++    for (const file of init.body.getAll("files")) {
++      if (/\.pdf$/i.test(file.name)) { indexed.push({ name: file.name, chunks: 0, skipped: "PDF reading runs on the server; this demo accepts .txt and .md" }); continue; }
++      const text = await file.text();
++      if (!text.trim()) { indexed.push({ name: file.name, chunks: 0, skipped: "no text found" }); continue; }
++      docs = docs.filter((d) => d.name !== file.name).concat({ name: file.name, text });
++      indexed.push({ name: file.name, chunks: chunk(text).length });
++    }
++    persist(); rebuild();
++    await new Promise((r) => setTimeout(r, 400));
++    return json(201, { indexed });
++  }
++  if (path === "/chat" && method === "POST") {
++    const { question } = JSON.parse(init.body);
++    const hits = search(question);
++    const text = answer(question, hits);
++    const enc = new TextEncoder();
++    const send = (c, e, d) => c.enqueue(enc.encode(`event: ${e}\ndata: ${JSON.stringify(d)}\n\n`));
++    const stream = new ReadableStream({
++      async start(c) {
++        await new Promise((r) => setTimeout(r, 350));
++        send(c, "sources", hits.map(({ source, text }) => ({ source, text })));
++        for (const w of text.match(/\S+\s*/g)) { send(c, "token", w); await new Promise((r) => setTimeout(r, 18)); }
++        send(c, "done", {}); c.close();
++      },
++    });
++    return new Response(stream, { headers: { "Content-Type": "text/event-stream" } });
++  }
++  return json(404, { error: "Not found" });
++};
+diff --git a/client/src/main.jsx b/client/src/main.jsx
+index d4694ae..0fb1d44 100644
+--- a/client/src/main.jsx
++++ b/client/src/main.jsx
+@@ -1,3 +1,4 @@
++import "./demo/mockApi.js";
+ import { StrictMode } from "react";
+ import { createRoot } from "react-dom/client";
+ import App from "./App.jsx";
+diff --git a/client/src/styles.css b/client/src/styles.css
+index 6843242..cf3901e 100644
+--- a/client/src/styles.css
++++ b/client/src/styles.css
+@@ -92,3 +92,5 @@ body { margin: 0; }
+   .app { grid-template-columns: 1fr; grid-template-rows: auto 1fr; }
+   .sidebar { border-right: none; border-bottom: 1px solid var(--border); max-height: 40vh; }
+ }
++
++.demo-examples{display:flex;flex-wrap:wrap;gap:8px;justify-content:center;max-width:560px;margin:18px auto 0}.demo-examples button{font:inherit;font-size:13.5px;padding:9px 14px;border-radius:100px;border:1px solid #ffffff26;background:#ffffff0d;color:inherit;cursor:pointer}.demo-examples button:hover{background:#ffffff1f}

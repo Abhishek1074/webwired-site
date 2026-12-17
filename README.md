@@ -19,6 +19,7 @@ Live at **https://webwired.site**.
 |---|---|
 | `public/index.html` | The website (styles and script included) |
 | `public/thanks.html`, `public/404.html` | Form thank-you page, not-found page |
+| `public/demo/*` | Live demo builds of the four projects (see `demo-src/README.md`) |
 | `public/images/work/*.webp` | Project screenshots shown in the Work section |
 | `public/images/og.jpg` | Preview image for links shared on social media |
 | `public/favicon.svg`, `public/apple-touch-icon.png` | Site icons |

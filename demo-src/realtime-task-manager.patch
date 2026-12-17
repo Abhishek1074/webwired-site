@@ -1,0 +1,369 @@
+diff --git a/client/src/demo/fakeSocket.js b/client/src/demo/fakeSocket.js
+new file mode 100644
+index 0000000..f5631bf
+--- /dev/null
++++ b/client/src/demo/fakeSocket.js
+@@ -0,0 +1,62 @@
++// Stand-in for socket.io-client in demo mode: events from the demo store
++// (this tab and other open tabs) are delivered like Socket.io room events.
++import { load, onBus, publish } from "./store.js";
++
++const TAB = Math.random().toString(36).slice(2);
++const TEAM_ONLINE = 2; // a couple of teammates who are "online"
++
++export function io(opts = {}) {
++  const handlers = new Map();
++  const rooms = new Set();
++  const tabs = new Map(); // tabId -> { projectId, user, seen }
++  let timer, off;
++
++  const fire = (event, payload) => (handlers.get(event) || []).forEach((fn) => fn(payload));
++  const myUser = () => {
++    const token = localStorage.getItem("taskflow_token");
++    const u = load().users.find((x) => x._id === load().sessions[token]);
++    return u && { id: u._id, name: u.name };
++  };
++  const presence = (projectId) => {
++    const p = load().projects.find((x) => x._id === projectId);
++    if (!p) return [];
++    const now = Date.now(), online = new Map();
++    const me = myUser(); if (me) online.set(me.id, me);
++    for (const [, t] of tabs) if (t.projectId === projectId && now - t.seen < 6000 && t.user) online.set(t.user.id, t.user);
++    p.members.filter((m) => !online.has(m.user)).slice(0, TEAM_ONLINE).forEach((m) => {
++      const u = load().users.find((x) => x._id === m.user);
++      if (u && u.email.endsWith("@taskflow.dev") && u.email !== "demo@taskflow.dev") online.set(u._id, { id: u._id, name: u.name });
++    });
++    return [...online.values()];
++  };
++  const beat = () => { for (const r of rooms) publish({ type: "presence", tab: TAB, projectId: r, user: myUser() }, { local: false }); };
++
++  const socket = {
++    connected: false,
++    connect() {
++      if (socket.connected) return socket;
++      socket.connected = true;
++      off = onBus((msg) => {
++        if (msg.type === "presence" && msg.tab !== TAB) { tabs.set(msg.tab, { projectId: msg.projectId, user: msg.user, seen: Date.now() }); if (rooms.has(msg.projectId)) fire("presence", presence(msg.projectId)); }
++        if (msg.type === "event" && rooms.has(msg.projectId)) {
++          if (msg.onlyUser && msg.onlyUser !== myUser()?.id) return;
++          if (msg.event === "members:updated" && !msg.payload.some((m) => m.user._id === myUser()?.id)) return fire("project:removed", { projectId: msg.projectId });
++          fire(msg.event, msg.payload);
++        }
++      });
++      timer = setInterval(() => { beat(); for (const r of rooms) fire("presence", presence(r)); }, 3000);
++      setTimeout(() => fire("connect"), 0);
++      return socket;
++    },
++    disconnect() { socket.connected = false; clearInterval(timer); off?.(); rooms.clear(); },
++    on(e, fn) { if (!handlers.has(e)) handlers.set(e, new Set()); handlers.get(e).add(fn); return socket; },
++    off(e, fn) { handlers.get(e)?.delete(fn); return socket; },
++    emit(e, projectId) {
++      if (e === "project:join") { rooms.add(projectId); beat(); setTimeout(() => fire("presence", presence(projectId)), 50); }
++      if (e === "project:leave") rooms.delete(projectId);
++      return socket;
++    },
++  };
++  return socket;
++}
++export default io;
+diff --git a/client/src/demo/mockApi.js b/client/src/demo/mockApi.js
+new file mode 100644
+index 0000000..2d3bfd4
+--- /dev/null
++++ b/client/src/demo/mockApi.js
+@@ -0,0 +1,181 @@
++import { hex, load, save, publish } from "./store.js";
++
++const TOKEN_KEY = "taskflow_token";
++const STATUSES = ["todo", "in_progress", "review", "done"], PRIORITIES = ["low", "medium", "high"];
++const RANK = { viewer: 0, editor: 1, owner: 2 };
++class HttpError extends Error { constructor(status, message) { super(message); this.status = status; } }
++
++const pubUser = (u) => u && { _id: u._id, id: u._id, name: u.name, email: u.email };
++const userById = (id) => load().users.find((u) => u._id === id);
++const roleOf = (p, uid) => p.members.find((m) => m.user === uid)?.role ?? null;
++const membersOut = (p) => p.members.map((m) => ({ user: pubUser(userById(m.user)), role: m.role }));
++const projectOut = (p, uid) => ({ ...p, members: membersOut(p), myRole: roleOf(p, uid) });
++const taskOut = (t) => ({ ...t, assignee: pubUser(userById(t.assignee)) ?? null, createdBy: pubUser(userById(t.createdBy)) });
++const projectTasks = (pid) => load().tasks.filter((t) => t.project === pid).sort((a, b) => STATUSES.indexOf(a.status) - STATUSES.indexOf(b.status) || a.order - b.order);
++const emit = (projectId, event, payload) => publish({ type: "event", projectId, event, payload });
++const session = (user) => { const token = "demo-" + hex(); load().sessions[token] = user._id; save(); return { user: pubUser(user), token }; };
++
++function me(headers) {
++  const token = (headers.get("Authorization") || "").replace("Bearer ", "");
++  const user = userById(load().sessions[token]);
++  if (!user) throw new HttpError(401, "Please log in again");
++  return user;
++}
++function project(id, user, min) {
++  const p = load().projects.find((x) => x._id === id);
++  if (!p) throw new HttpError(404, "Project not found");
++  const role = roleOf(p, user._id);
++  if (!role) throw new HttpError(403, "You are not a member of this project");
++  if (RANK[role] < RANK[min]) throw new HttpError(403, `This needs ${min} access`);
++  return p;
++}
++function checkTask(body, p) {
++  if (body.title !== undefined && !String(body.title).trim()) throw new HttpError(400, "Title is required");
++  if (body.status && !STATUSES.includes(body.status)) throw new HttpError(400, "Invalid status");
++  if (body.priority && !PRIORITIES.includes(body.priority)) throw new HttpError(400, "Invalid priority");
++  if (body.assignee && !roleOf(p, body.assignee)) throw new HttpError(400, "Assignee is not a project member");
++}
++const nextOrder = (pid, status) => Math.max(-1, ...load().tasks.filter((t) => t.project === pid && t.status === status).map((t) => t.order)) + 1;
++const pick = (b, keys) => Object.fromEntries(keys.filter((k) => b[k] !== undefined).map((k) => [k, k === "title" ? String(b[k]).trim() : b[k]]));
++
++const routes = [
++  ["POST", /^\/auth\/register$/, (_, b) => {
++    const db = load();
++    if (!b.name?.trim() || !b.email?.includes("@") || (b.password || "").length < 6) throw new HttpError(400, "Name, a valid email and a password of 6+ characters are required");
++    if (db.users.some((u) => u.email === b.email.toLowerCase())) throw new HttpError(409, "An account with this email already exists");
++    const user = { _id: hex(), name: b.name.trim(), email: b.email.toLowerCase(), password: b.password };
++    db.users.push(user); save();
++    return [201, session(user)];
++  }],
++  ["POST", /^\/auth\/login$/, (_, b) => {
++    const user = load().users.find((u) => u.email === String(b.email || "").toLowerCase());
++    if (!user || user.password !== b.password) throw new HttpError(401, "Invalid email or password");
++    return [200, session(user)];
++  }],
++  ["GET", /^\/auth\/me$/, (h) => [200, { user: pubUser(me(h)) }]],
++  ["GET", /^\/projects$/, (h) => {
++    const u = me(h), db = load();
++    const ps = db.projects.filter((p) => roleOf(p, u._id)).sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
++    return [200, { projects: ps.map((p) => { const ts = projectTasks(p._id); return { ...projectOut(p, u._id), taskCount: ts.length, doneCount: ts.filter((t) => t.status === "done").length }; }) }];
++  }],
++  ["POST", /^\/projects$/, (h, b) => {
++    const u = me(h);
++    if (!b.name?.trim()) throw new HttpError(400, "Project name is required");
++    const now = new Date().toISOString();
++    const p = { _id: hex(), name: b.name.trim(), description: b.description || "", members: [{ user: u._id, role: "owner" }], createdAt: now, updatedAt: now };
++    load().projects.push(p); save();
++    return [201, { project: projectOut(p, u._id) }];
++  }],
++  ["GET", /^\/projects\/(\w+)$/, (h, _, [id]) => { const u = me(h); return [200, { project: projectOut(project(id, u, "viewer"), u._id) }]; }],
++  ["PATCH", /^\/projects\/(\w+)$/, (h, b, [id]) => {
++    const u = me(h), p = project(id, u, "owner");
++    Object.assign(p, pick(b, ["name", "description"]), { updatedAt: new Date().toISOString() }); save();
++    emit(id, "project:updated", { ...p, members: membersOut(p) });
++    return [200, { project: projectOut(p, u._id) }];
++  }],
++  ["DELETE", /^\/projects\/(\w+)$/, (h, _, [id]) => {
++    const u = me(h); project(id, u, "owner"); const db = load();
++    db.tasks = db.tasks.filter((t) => t.project !== id); db.projects = db.projects.filter((p) => p._id !== id); save();
++    emit(id, "project:deleted", { projectId: id });
++    return [204];
++  }],
++  ["POST", /^\/projects\/(\w+)\/members$/, (h, b, [id]) => {
++    const u = me(h), p = project(id, u, "owner");
++    const user = load().users.find((x) => x.email === String(b.email || "").toLowerCase());
++    if (!user) throw new HttpError(404, "No user with that email. Ask them to sign up first.");
++    if (roleOf(p, user._id)) throw new HttpError(409, "User is already a member");
++    p.members.push({ user: user._id, role: b.role || "editor" }); save();
++    emit(id, "members:updated", membersOut(p));
++    return [201, { members: membersOut(p) }];
++  }],
++  ["PATCH", /^\/projects\/(\w+)\/members\/(\w+)$/, (h, b, [id, uid]) => {
++    const u = me(h), p = project(id, u, "owner"), m = p.members.find((x) => x.user === uid);
++    if (!m) throw new HttpError(404, "Member not found");
++    if (m.role === "owner" && b.role !== "owner" && p.members.filter((x) => x.role === "owner").length === 1) throw new HttpError(400, "A project needs at least one owner");
++    m.role = b.role; save();
++    emit(id, "members:updated", membersOut(p));
++    return [200, { members: membersOut(p) }];
++  }],
++  ["DELETE", /^\/projects\/(\w+)\/members\/(\w+)$/, (h, _, [id, uid]) => {
++    const u = me(h), p = project(id, u, uid === u._id ? "viewer" : "owner");
++    const m = p.members.find((x) => x.user === uid);
++    if (!m) throw new HttpError(404, "Member not found");
++    if (m.role === "owner" && p.members.filter((x) => x.role === "owner").length === 1) throw new HttpError(400, "A project needs at least one owner");
++    p.members = p.members.filter((x) => x.user !== uid);
++    load().tasks.forEach((t) => { if (t.project === id && t.assignee === uid) t.assignee = null; }); save();
++    emit(id, "members:updated", membersOut(p));
++    publish({ type: "event", projectId: id, event: "project:removed", payload: { projectId: id }, onlyUser: uid });
++    return [200, { members: membersOut(p) }];
++  }],
++  ["GET", /^\/projects\/(\w+)\/tasks$/, (h, _, [id]) => { project(id, me(h), "viewer"); return [200, { tasks: projectTasks(id).map(taskOut) }]; }],
++  ["POST", /^\/projects\/(\w+)\/tasks$/, (h, b, [id]) => {
++    const u = me(h), p = project(id, u, "editor"); checkTask({ title: b.title ?? "", ...b }, p);
++    const status = b.status || "todo", now = new Date().toISOString();
++    const t = { _id: hex(), project: id, title: "", description: "", priority: "medium", assignee: null, dueDate: null, ...pick(b, ["title", "description", "priority", "assignee", "dueDate"]), status, order: nextOrder(id, status), createdBy: u._id, createdAt: now, updatedAt: now };
++    load().tasks.push(t); save();
++    emit(id, "task:created", taskOut(t));
++    return [201, { task: taskOut(t) }];
++  }],
++  ["PATCH", /^\/tasks\/(\w+)$/, (h, b, [tid]) => {
++    const u = me(h), t = load().tasks.find((x) => x._id === tid);
++    if (!t) throw new HttpError(404, "Task not found");
++    const p = project(t.project, u, "editor"); checkTask(b, p);
++    if (b.status && b.status !== t.status) t.order = nextOrder(t.project, b.status);
++    Object.assign(t, pick(b, ["title", "description", "status", "priority", "assignee", "dueDate"]), { updatedAt: new Date().toISOString() }); save();
++    emit(t.project, "task:updated", taskOut(t));
++    return [200, { task: taskOut(t) }];
++  }],
++  ["DELETE", /^\/tasks\/(\w+)$/, (h, _, [tid]) => {
++    const u = me(h), db = load(), t = db.tasks.find((x) => x._id === tid);
++    if (!t) throw new HttpError(404, "Task not found");
++    project(t.project, u, "editor");
++    db.tasks = db.tasks.filter((x) => x._id !== tid); save();
++    emit(t.project, "task:deleted", { id: tid });
++    return [204];
++  }],
++  ["PUT", /^\/projects\/(\w+)\/tasks\/move$/, (h, b, [id]) => {
++    const u = me(h); project(id, u, "editor");
++    const db = load(), task = db.tasks.find((t) => t._id === b.taskId && t.project === id);
++    if (!task) throw new HttpError(404, "Task not found");
++    if (!STATUSES.includes(b.status)) throw new HttpError(400, "Invalid status");
++    const from = task.status;
++    const target = projectTasks(id).filter((t) => t.status === b.status && t._id !== task._id);
++    target.splice(Math.min(b.index, target.length), 0, task);
++    target.forEach((t, i) => { t.order = i; t.status = b.status; });
++    if (from !== b.status) projectTasks(id).filter((t) => t.status === from).forEach((t, i) => { t.order = i; });
++    save();
++    const tasks = projectTasks(id).map(taskOut);
++    emit(id, "tasks:reordered", tasks);
++    return [200, { tasks }];
++  }],
++];
++
++// sign straight into the demo account so the board opens immediately
++const db = load();
++if (!localStorage.getItem(TOKEN_KEY) && !localStorage.getItem("taskflow_demo_loggedout")) {
++  const demo = db.users[0], token = "demo-" + demo._id;
++  db.sessions[token] = demo._id; save();
++  localStorage.setItem(TOKEN_KEY, token);
++}
++window.addEventListener("auth:logout", () => localStorage.setItem("taskflow_demo_loggedout", "1"));
++
++const realFetch = window.fetch.bind(window);
++const json = (status, body) => new Response(status === 204 ? null : JSON.stringify(body), { status, headers: { "Content-Type": "application/json" } });
++window.fetch = async (input, init = {}) => {
++  const url = new URL(typeof input === "string" ? input : input.url, location.href);
++  const i = url.pathname.indexOf("/api/");
++  if (url.origin !== location.origin || i < 0) return realFetch(input, init);
++  const path = url.pathname.slice(i + 4), method = (init.method || "GET").toUpperCase();
++  await new Promise((r) => setTimeout(r, 90));
++  for (const [m, re, fn] of routes) {
++    const match = m === method && path.match(re);
++    if (!match) continue;
++    try {
++      const [status, body] = fn(new Headers(init.headers), init.body ? JSON.parse(init.body) : {}, match.slice(1));
++      return json(status, body);
++    } catch (e) {
++      return json(e.status || 500, { error: e.message });
++    }
++  }
++  return json(404, { error: "Not found" });
++};
+diff --git a/client/src/demo/store.js b/client/src/demo/store.js
+new file mode 100644
+index 0000000..d21d167
+--- /dev/null
++++ b/client/src/demo/store.js
+@@ -0,0 +1,67 @@
++// Demo mode: an in-browser stand-in for the Express + MongoDB backend.
++// Data lives in localStorage so it survives reloads; BroadcastChannel carries
++// the realtime events between open tabs, the way Socket.io rooms do on the server.
++const KEY = "taskflow_demo_db_v1";
++const DAY = 86400000;
++export const hex = () => Array.from(crypto.getRandomValues(new Uint8Array(12)), (b) => b.toString(16).padStart(2, "0")).join("");
++const iso = (days) => (days == null ? null : new Date(Date.now() + days * DAY).toISOString());
++
++function seed() {
++  const U = [
++    { _id: hex(), name: "Demo User", email: "demo@taskflow.dev", password: "demo1234" },
++    { _id: hex(), name: "Neha Kapoor", email: "neha@taskflow.dev", password: "demo1234" },
++    { _id: hex(), name: "Arjun Mehta", email: "arjun@taskflow.dev", password: "demo1234" },
++    { _id: hex(), name: "Riya Verma", email: "riya@taskflow.dev", password: "demo1234" },
++  ];
++  const [me, neha, arjun, riya] = U;
++  const now = new Date().toISOString();
++  const P = [
++    { _id: hex(), name: "Product Launch Q1", description: "Everything for the January release", members: [{ user: me._id, role: "owner" }, { user: neha._id, role: "editor" }, { user: arjun._id, role: "editor" }, { user: riya._id, role: "viewer" }], createdAt: now, updatedAt: now },
++    { _id: hex(), name: "Website Redesign", description: "New marketing site and blog", members: [{ user: me._id, role: "owner" }, { user: neha._id, role: "editor" }], createdAt: now, updatedAt: now },
++    { _id: hex(), name: "Client Onboarding", description: "Templates and checklists for new clients", members: [{ user: neha._id, role: "owner" }, { user: me._id, role: "editor" }, { user: arjun._id, role: "viewer" }], createdAt: now, updatedAt: now },
++  ];
++  const T = [];
++  const add = (p, status, title, priority, who, due, description = "") =>
++    T.push({ _id: hex(), project: p._id, title, description, status, priority, assignee: who?._id ?? null, dueDate: iso(due), order: T.filter((t) => t.project === p._id && t.status === status).length, createdBy: me._id, createdAt: now, updatedAt: now });
++  const [launch, site, onboard] = P;
++  add(launch, "todo", "Write onboarding email sequence", "medium", arjun, 5, "Three emails: welcome, first project, invite your team.");
++  add(launch, "todo", "Set up error monitoring", "low", riya, 9);
++  add(launch, "todo", "Design empty states for board", "medium", neha, null);
++  add(launch, "in_progress", "Build Stripe checkout flow", "high", me, 2, "Monthly and yearly plans, with GST invoices.");
++  add(launch, "in_progress", "Mobile layout for task modal", "medium", arjun, 1);
++  add(launch, "in_progress", "Rate limit auth endpoints", "high", riya, -1);
++  add(launch, "review", "Optimistic drag and drop rollback", "high", me, 0);
++  add(launch, "review", "Presence indicator tooltips", "low", neha, 3);
++  add(launch, "done", "JWT auth with bcrypt passwords", "high", me, null);
++  add(launch, "done", "Role-based project access", "medium", arjun, null);
++  add(launch, "done", "Socket.io room per project", "medium", me, null);
++  add(site, "todo", "Collect client testimonials", "medium", neha, 6);
++  add(site, "in_progress", "New pricing page", "high", me, 2);
++  add(site, "done", "Hero section and navigation", "medium", me, null);
++  add(site, "done", "Contact form with spam protection", "medium", neha, null);
++  add(onboard, "todo", "Kickoff call agenda template", "medium", me, 4);
++  add(onboard, "in_progress", "Access checklist for new clients", "high", neha, 1);
++  add(onboard, "done", "Welcome pack PDF", "low", arjun, null);
++  return { users: U, projects: P, tasks: T, sessions: { ["demo-" + me._id]: me._id } };
++}
++
++let db;
++export function load() {
++  if (db) return db;
++  try { db = JSON.parse(localStorage.getItem(KEY)); } catch { db = null; }
++  if (!db) { db = seed(); save(); }
++  return db;
++}
++export function save() { try { localStorage.setItem(KEY, JSON.stringify(db)); } catch {} }
++export function reload() { db = null; return load(); }
++export function resetDemo() { localStorage.removeItem(KEY); localStorage.removeItem("taskflow_token"); localStorage.removeItem("taskflow_demo_loggedout"); db = null; }
++
++// realtime bus between tabs
++const channel = "BroadcastChannel" in window ? new BroadcastChannel("taskflow-demo") : null;
++const listeners = new Set();
++export function onBus(fn) { listeners.add(fn); return () => listeners.delete(fn); }
++export function publish(msg, { local = true } = {}) {
++  channel?.postMessage(msg);
++  if (local) listeners.forEach((fn) => fn(msg));
++}
++channel?.addEventListener("message", (e) => { if (e.data?.type === "event") reload(); listeners.forEach((fn) => fn(e.data)); });
+diff --git a/client/src/main.jsx b/client/src/main.jsx
+index b4c6be0..51d7cd7 100644
+--- a/client/src/main.jsx
++++ b/client/src/main.jsx
+@@ -1,16 +1,17 @@
++import "./demo/mockApi.js";
+ import { StrictMode } from "react";
+ import { createRoot } from "react-dom/client";
+-import { BrowserRouter } from "react-router-dom";
++import { HashRouter } from "react-router-dom";
+ import { AuthProvider } from "./context/AuthContext.jsx";
+ import App from "./App.jsx";
+ import "./styles.css";
+ 
+ createRoot(document.getElementById("root")).render(
+   <StrictMode>
+-    <BrowserRouter>
++    <HashRouter>
+       <AuthProvider>
+         <App />
+       </AuthProvider>
+-    </BrowserRouter>
++    </HashRouter>
+   </StrictMode>
+ );
+diff --git a/client/vite.demo.config.js b/client/vite.demo.config.js
+new file mode 100644
+index 0000000..d907fe4
+--- /dev/null
++++ b/client/vite.demo.config.js
+@@ -0,0 +1,10 @@
++import { defineConfig } from "vite";
++import react from "@vitejs/plugin-react";
++import { fileURLToPath } from "node:url";
++
++// Static demo build: no backend, socket.io-client swapped for an in-browser stand-in
++export default defineConfig({
++  plugins: [react()],
++  base: "./",
++  resolve: { alias: { "socket.io-client": fileURLToPath(new URL("./src/demo/fakeSocket.js", import.meta.url)) } },
++});

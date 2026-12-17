@@ -1,0 +1,181 @@
+diff --git a/client/src/chartSetup.js b/client/src/chartSetup.js
+index 38678c1..f8b5323 100644
+--- a/client/src/chartSetup.js
++++ b/client/src/chartSetup.js
+@@ -6,12 +6,13 @@ import {
+   Filler,
+   Legend,
+   LinearScale,
++  LineController,
+   LineElement,
+   PointElement,
+   Tooltip,
+ } from "chart.js";
+ 
+-ChartJS.register(ArcElement, BarElement, CategoryScale, Filler, Legend, LinearScale, LineElement, PointElement, Tooltip);
++ChartJS.register(ArcElement, BarElement, CategoryScale, Filler, Legend, LinearScale, LineController, LineElement, PointElement, Tooltip);
+ 
+ ChartJS.defaults.font.family = "Inter, system-ui, -apple-system, 'Segoe UI', sans-serif";
+ ChartJS.defaults.font.size = 12;
+diff --git a/client/src/demo/mockApi.js b/client/src/demo/mockApi.js
+new file mode 100644
+index 0000000..e881411
+--- /dev/null
++++ b/client/src/demo/mockApi.js
+@@ -0,0 +1,147 @@
++// Demo mode: answers the dashboard's /api calls in the browser from sample data
++// generated with the project's own seed script (no MongoDB needed).
++import raw from "./data.json";
++
++const DAY = 86400000, TZ = "Asia/Kolkata";
++const ST = ["delivered", "shipped", "processing", "cancelled", "returned"], PM = ["upi", "card", "cod", "netbanking"];
++const VALID = new Set(["delivered", "shipped", "processing"]);
++// move the data so it always ends today
++const shift = Math.floor((Date.now() - raw.generatedAt) / DAY) * DAY;
++const products = raw.products.map(([name, category, price, cost], i) => ({ id: "p" + i, name, category, price, cost }));
++const customers = raw.customers.map(([name, city, region, su], i) => ({ id: "c" + i, name, city, region, signup: su * 60000 + shift }));
++const orders = raw.orders.map(([no, c, t, s, pm, flat]) => {
++  const items = [];
++  for (let k = 0; k < flat.length; k += 2) {
++    const p = products[flat[k]];
++    items.push({ product: p.id, name: p.name, category: p.category, quantity: flat[k + 1], price: p.price, cost: p.cost });
++  }
++  const cust = customers[c];
++  return { _id: "o" + no, orderNumber: "ORD-" + no, customer: cust, items, total: items.reduce((a, i) => a + i.price * i.quantity, 0),
++    status: ST[s], paymentMethod: PM[pm], region: cust.region, createdAt: t * 60000 + shift };
++}).filter((o) => o.createdAt <= Date.now()).sort((a, b) => b.createdAt - a.createdAt);
++
++const round = (n) => Math.round(n * 100) / 100;
++const fmt = (opts) => new Intl.DateTimeFormat("en-CA", { timeZone: TZ, ...opts });
++const dayFmt = fmt({ year: "numeric", month: "2-digit", day: "2-digit" });
++const hourFmt = new Intl.DateTimeFormat("en-GB", { timeZone: TZ, hour: "2-digit", hourCycle: "h23" });
++const localDay = (d) => dayFmt.format(d);
++
++function parseFilters(q) {
++  const to = q.get("to") ? new Date(q.get("to")) : new Date();
++  const from = q.get("from") ? new Date(q.get("from")) : new Date(to - 30 * DAY);
++  if (q.get("to") && /^\d{4}-\d{2}-\d{2}$/.test(q.get("to"))) to.setTime(to.getTime() + DAY - 1);
++  const c = q.get("category"), r = q.get("region");
++  return { from: +from, to: +to, category: c && c !== "all" ? c : null, region: r && r !== "all" ? r : null };
++}
++const inRange = (o, f) => o.createdAt >= f.from && o.createdAt <= f.to;
++function match(f, validOnly = true) {
++  return orders.filter((o) => inRange(o, f) && (!validOnly || VALID.has(o.status)) &&
++    (!f.category || o.items.some((i) => i.category === f.category)) && (!f.region || o.region === f.region));
++}
++const itemsOf = (o, cat) => (cat ? o.items.filter((i) => i.category === cat) : o.items);
++const amount = (o, cat) => itemsOf(o, cat).reduce((a, i) => a + i.price * i.quantity, 0);
++const profit = (o, cat) => itemsOf(o, cat).reduce((a, i) => a + (i.price - i.cost) * i.quantity, 0);
++const groupSum = (list, key, val) => { const m = new Map(); for (const x of list) m.set(key(x), (m.get(key(x)) || 0) + val(x)); return m; };
++
++function kpis(f) {
++  const os = match(f);
++  const revenue = os.reduce((a, o) => a + amount(o, f.category), 0);
++  const prof = os.reduce((a, o) => a + profit(o, f.category), 0);
++  const newCustomers = customers.filter((c) => c.signup >= f.from && c.signup <= f.to && (!f.region || c.region === f.region)).length;
++  return { revenue: round(revenue), profit: round(prof), orders: os.length, avgOrderValue: os.length ? round(revenue / os.length) : 0,
++    customers: new Set(os.map((o) => o.customer.id)).size, newCustomers };
++}
++function isoWeekKey(day) {
++  const d = new Date(`${day}T00:00:00Z`), dow = (d.getUTCDay() + 6) % 7;
++  d.setUTCDate(d.getUTCDate() - dow + 3);
++  const y = d.getUTCFullYear();
++  return `${y}-W${String(1 + Math.floor((d - Date.UTC(y, 0, 1)) / 604800000)).padStart(2, "0")}`;
++}
++const bucketKey = (day, u) => (u === "day" ? day : u === "month" ? day.slice(0, 7) : isoWeekKey(day));
++function pickInterval(f, req) {
++  if (["day", "week", "month"].includes(req)) return req;
++  const days = (f.to - f.from) / DAY;
++  return days <= 45 ? "day" : days <= 180 ? "week" : "month";
++}
++const sortBy = (k) => (a, b) => b[k] - a[k];
++
++const routes = {
++  "/orders/meta": () => ({ categories: [...new Set(products.map((p) => p.category))].sort(), regions: [...new Set(customers.map((c) => c.region))].sort(),
++    statuses: ST, dataRange: { from: new Date(orders.at(-1).createdAt), to: new Date(orders[0].createdAt) } }),
++  "/analytics/overview": (f) => {
++    const span = f.to - f.from, prev = { ...f, from: f.from - span - 1, to: f.from - 1 };
++    const all = match(f, false), lost = all.filter((o) => o.status === "cancelled" || o.status === "returned").length;
++    return { range: { from: new Date(f.from), to: new Date(f.to) }, current: { ...kpis(f), cancelRate: all.length ? round((lost / all.length) * 100) : 0 }, previous: kpis(prev) };
++  },
++  "/analytics/revenue-trend": (f, q) => {
++    const unit = pickInterval(f, q.get("interval"));
++    const rows = new Map();
++    for (const o of match(f)) {
++      const k = bucketKey(localDay(o.createdAt), unit), r = rows.get(k) || { revenue: 0, profit: 0, orders: 0 };
++      r.revenue += amount(o, f.category); r.profit += profit(o, f.category); r.orders++; rows.set(k, r);
++    }
++    const points = [], seen = new Set();
++    for (let t = f.from; t <= f.to; t += DAY) {
++      const day = localDay(t), key = bucketKey(day, unit);
++      if (seen.has(key)) continue; seen.add(key);
++      const r = rows.get(key);
++      points.push({ key, date: day, revenue: round(r?.revenue ?? 0), profit: round(r?.profit ?? 0), orders: r?.orders ?? 0 });
++    }
++    return { interval: unit, points };
++  },
++  "/analytics/categories": (f) => {
++    const m = new Map();
++    for (const o of match(f)) for (const i of o.items) {
++      if (f.category && i.category !== f.category) continue;
++      const r = m.get(i.category) || { category: i.category, revenue: 0, units: 0, orders: new Set() };
++      r.revenue += i.price * i.quantity; r.units += i.quantity; r.orders.add(o._id); m.set(i.category, r);
++    }
++    return { categories: [...m.values()].map((r) => ({ ...r, orders: r.orders.size })).sort(sortBy("revenue")) };
++  },
++  "/analytics/top-products": (f, q) => {
++    const m = new Map();
++    for (const o of match(f)) for (const i of o.items) {
++      if (f.category && i.category !== f.category) continue;
++      const r = m.get(i.product) || { productId: i.product, name: i.name, category: i.category, units: 0, revenue: 0 };
++      r.units += i.quantity; r.revenue += i.price * i.quantity; m.set(i.product, r);
++    }
++    return { products: [...m.values()].sort(sortBy("revenue")).slice(0, Math.min(+q.get("limit") || 5, 20)) };
++  },
++  "/analytics/status": (f) => ({ statuses: [...groupSum(match(f, false), (o) => o.status, () => 1)].map(([status, count]) => ({ status, count })).sort(sortBy("count")) }),
++  "/analytics/regions": (f) => {
++    const os = match(f), rev = groupSum(os, (o) => o.region, (o) => amount(o, f.category)), cnt = groupSum(os, (o) => o.region, () => 1);
++    return { regions: [...rev].map(([region, revenue]) => ({ region, revenue, orders: cnt.get(region) })).sort(sortBy("revenue")) };
++  },
++  "/analytics/payments": (f) => ({ payments: [...groupSum(match(f), (o) => o.paymentMethod, () => 1)].map(([method, count]) => ({ method, count })).sort(sortBy("count")) }),
++  "/analytics/hourly": (f) => {
++    const m = groupSum(match(f), (o) => Number(hourFmt.format(o.createdAt)), () => 1);
++    return { hours: Array.from({ length: 24 }, (_, h) => ({ hour: h, orders: m.get(h) ?? 0 })) };
++  },
++  "/analytics/top-customers": (f, q) => {
++    const m = new Map();
++    for (const o of match(f)) {
++      const r = m.get(o.customer.id) || { customerId: o.customer.id, name: o.customer.name, city: o.customer.city, spent: 0, orders: 0, lastOrder: 0 };
++      r.spent += amount(o, f.category); r.orders++; r.lastOrder = Math.max(r.lastOrder, o.createdAt); m.set(o.customer.id, r);
++    }
++    return { customers: [...m.values()].sort(sortBy("spent")).slice(0, Math.min(+q.get("limit") || 5, 20)).map((r) => ({ ...r, lastOrder: new Date(r.lastOrder) })) };
++  },
++  "/orders": (f, q) => {
++    const page = Math.max(+q.get("page") || 1, 1), limit = Math.min(Math.max(+q.get("limit") || 10, 1), 50);
++    let os = match(f, false);
++    if (ST.includes(q.get("status"))) os = os.filter((o) => o.status === q.get("status"));
++    if (q.get("search")) os = os.filter((o) => o.orderNumber.toLowerCase().includes(q.get("search").toLowerCase()));
++    const slice = os.slice((page - 1) * limit, page * limit).map((o) => ({ ...o, customer: { _id: o.customer.id, name: o.customer.name, city: o.customer.city }, createdAt: new Date(o.createdAt) }));
++    return { orders: slice, page, limit, total: os.length, pages: Math.ceil(os.length / limit) };
++  },
++};
++
++const realFetch = window.fetch.bind(window);
++window.fetch = async (input, init) => {
++  const url = new URL(typeof input === "string" ? input : input.url, location.href);
++  const i = url.pathname.indexOf("/api/");
++  if (url.origin !== location.origin || i < 0) return realFetch(input, init);
++  const route = routes[url.pathname.slice(i + 4)];
++  await new Promise((r) => setTimeout(r, 120));
++  if (!route) return new Response(JSON.stringify({ error: "Not found" }), { status: 404, headers: { "Content-Type": "application/json" } });
++  return new Response(JSON.stringify(route(parseFilters(url.searchParams), url.searchParams)), { headers: { "Content-Type": "application/json" } });
++};
+diff --git a/client/src/main.jsx b/client/src/main.jsx
+index 692f8ed..062a73d 100644
+--- a/client/src/main.jsx
++++ b/client/src/main.jsx
+@@ -1,3 +1,4 @@
++import "./demo/mockApi.js";
+ import { StrictMode } from "react";
+ import { createRoot } from "react-dom/client";
+ import "./chartSetup.js";
