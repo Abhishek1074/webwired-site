@@ -1,0 +1,9 @@
+{
+  // Cloudflare Worker that serves the static Webwired site from ./public
+  "name": "silent-union-a89d",
+  "compatibility_date": "2026-12-12",
+  "assets": {
+    "directory": "./public",
+    "not_found_handling": "404-page"
+  }
+}
