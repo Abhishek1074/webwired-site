@@ -23,3 +23,5 @@ Live at **https://webwired.site**.
 | `public/favicon.svg`, `public/apple-touch-icon.png` | Site icons |
 | `public/robots.txt`, `public/sitemap.xml` | Search engine files |
 | `public/_headers` | Security and caching headers |
+
+_Deployed automatically by Cloudflare Workers Builds._
